@@ -8,6 +8,7 @@ from mooring.models import Booking, MooringsiteRate, MooringAreaGroup, GlobalSet
 from mooring.reports import outstanding_bookings
 from mooring.emails import send_booking_confirmation, send_booking_period_email
 from mooring.utils import oracle_integration
+from mooring.email_reports import process_pending_requests
 
 class UnpaidBookingsReportCronJob(CronJobBase):
     RUN_AT_TIMES = ['00:30']
@@ -102,3 +103,16 @@ class RegisteredVesselsImport(CronJobBase):
     def do(self):
         path = '/mnt/lotusnotes_dump/'
         management.call_command('lotus_notes_vessels', path)
+
+
+class EmailReportsCronJob(CronJobBase):
+    # runcrons is called every 5 minutes (python-cron). With run_every_mins=5
+    # django-cron can skip a run when the next call starts a moment early, so
+    # 1 minute makes this job run on every call.
+    RUN_EVERY_MINS = 1
+
+    schedule = Schedule(run_every_mins=RUN_EVERY_MINS)
+    code = 'mooring.email_reports'
+
+    def do(self):
+        process_pending_requests()

@@ -138,8 +138,14 @@ CRON_CLASSES = [
     'mooring.cron.OracleIntegrationCronJob',
     'mooring.cron.CheckMooringsNoBookingPeriod',
     'mooring.cron.RegisteredVesselsImport',
+    'mooring.cron.EmailReportsCronJob',
     'appmonitor_client.cron.CronJobAppMonitorClient',
 ]
+
+# Email reports (staff page /dashboard/email-reports/): requests handled per cron run
+# and the largest number of rows a staff member can ask for.
+EMAIL_REPORTS_PER_RUN = decouple.config('EMAIL_REPORTS_PER_RUN', default=3, cast=int)
+EMAIL_REPORTS_MAX_ROWS = decouple.config('EMAIL_REPORTS_MAX_ROWS', default=100000, cast=int)
 
 # Additional logging for mooring
 LOGGING['disable_existing_loggers'] = False

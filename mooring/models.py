@@ -3507,5 +3507,50 @@ class UpdateLog(models.Model):
     model_name = models.CharField(max_length=200)
     json_context = django_models.JSONField(null=True,blank=True, default=dict)
     created = models.DateTimeField(default=timezone.now, editable=False)
+
+
+class EmailReportRequest(models.Model):
+    """A staff request for a report that the cron job builds and emails later."""
+
+    REPORT_TYPE_CHOICES = (
+        ('mooring', 'Mooring'),
+        ('closure', 'Closure'),
+        ('booking', 'Booking'),
+        ('admissions', 'Admissions'),
+    )
+    FILE_FORMAT_CHOICES = (
+        ('excel', 'Excel'),
+        ('csv', 'CSV'),
+    )
+    STATUS_PENDING = 0
+    STATUS_RUNNING = 1
+    STATUS_COMPLETED = 2
+    STATUS_FAILED = 3
+    STATUS_CHOICES = (
+        (STATUS_PENDING, 'Pending'),
+        (STATUS_RUNNING, 'Running'),
+        (STATUS_COMPLETED, 'Completed'),
+        (STATUS_FAILED, 'Failed'),
+    )
+
+    report_type = models.CharField(max_length=20, choices=REPORT_TYPE_CHOICES)
+    file_format = models.CharField(max_length=10, choices=FILE_FORMAT_CHOICES)
+    max_rows = models.PositiveIntegerField()
+    filters = django_models.JSONField(default=dict, blank=True)
+    # Ledger user id, same style as AdmissionsBooking.customer_id
+    requested_by_id = models.IntegerField()
+    requested_email = models.CharField(max_length=255)
+    status = models.SmallIntegerField(choices=STATUS_CHOICES, default=STATUS_PENDING)
+    error = models.TextField(blank=True, default='')
+    row_count = models.IntegerField(null=True, blank=True)
+    created = models.DateTimeField(default=timezone.now, editable=False)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ('-id',)
+
+    def __str__(self):
+        return '{} report for {} ({})'.format(self.get_report_type_display(), self.requested_email, self.get_status_display())
     
 

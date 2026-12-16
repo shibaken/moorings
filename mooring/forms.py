@@ -7,6 +7,7 @@ from crispy_forms.helper import FormHelper
 from crispy_forms.layout import Layout, Submit, HTML, Fieldset, MultiField, Div, Button
 from django.forms import Form, ModelForm, ChoiceField, FileField, CharField, Textarea, ClearableFileInput, HiddenInput, Field, RadioSelect, ModelChoiceField, Select, CheckboxInput
 from django.utils.safestring import mark_safe
+from django.core.validators import MaxValueValidator
 import re
 
 class BaseFormHelper(FormHelper):
@@ -495,3 +496,63 @@ class AnonymousMakeBookingsForm(MakeBookingsForm):
             if (self.cleaned_data.get('email') != self.cleaned_data.get('confirm_email')):
                 raise forms.ValidationError('Email and confirmation email fields do not match.')
 
+
+# ---------------------------------------------------------------------------
+# Email reports (/dashboard/email-reports/). Choices depend on the staff
+# member's mooring groups, so they are passed in by the view.
+# ---------------------------------------------------------------------------
+
+def _add_bootstrap_classes(form):
+    for field in form.fields.values():
+        css = 'form-select' if isinstance(field.widget, forms.Select) else 'form-control'
+        field.widget.attrs['class'] = css
+
+
+class EmailReportCommonForm(forms.Form):
+    file_format = forms.ChoiceField(label='Format', choices=models.EmailReportRequest.FILE_FORMAT_CHOICES, initial='excel')
+    max_rows = forms.IntegerField(label='# Records for Report', min_value=1, initial=100000)
+
+    def __init__(self, *args, **kwargs):
+        max_rows_limit = kwargs.pop('max_rows_limit')
+        super(EmailReportCommonForm, self).__init__(*args, **kwargs)
+        self.fields['max_rows'].validators.append(MaxValueValidator(max_rows_limit))
+        self.fields['max_rows'].widget.attrs['max'] = max_rows_limit
+        self.fields['max_rows'].initial = min(100000, max_rows_limit)
+        _add_bootstrap_classes(self)
+
+
+def _check_date_order(form, from_field, to_field):
+    date_from = form.cleaned_data.get(from_field)
+    date_to = form.cleaned_data.get(to_field)
+    if date_from and date_to and date_to < date_from:
+        raise forms.ValidationError('The To date must not be before the From date.')
+
+
+class ClosureReportForm(forms.Form):
+    location = forms.TypedChoiceField(label='Location', coerce=int, empty_value=None, required=False)
+    reason = forms.TypedChoiceField(label='Reason', coerce=int, empty_value=None, required=False)
+    date_from = forms.DateField(label='Closure From', required=False, widget=forms.DateInput(attrs={'type': 'date'}, format='%Y-%m-%d'))
+    date_to = forms.DateField(label='Closure To', required=False, widget=forms.DateInput(attrs={'type': 'date'}, format='%Y-%m-%d'))
+
+    def __init__(self, *args, **kwargs):
+        location_choices = kwargs.pop('location_choices')
+        reason_choices = kwargs.pop('reason_choices')
+        super(ClosureReportForm, self).__init__(*args, **kwargs)
+        self.fields['location'].choices = [('', 'All')] + list(location_choices)
+        self.fields['reason'].choices = [('', 'All')] + list(reason_choices)
+        _add_bootstrap_classes(self)
+
+    def clean(self):
+        cleaned_data = super(ClosureReportForm, self).clean()
+        _check_date_order(self, 'date_from', 'date_to')
+        return cleaned_data
+
+    def filters(self):
+        """Validated data as JSON-safe values for EmailReportRequest.filters."""
+        d = self.cleaned_data
+        return {
+            'location': d.get('location'),
+            'reason': d.get('reason'),
+            'date_from': d['date_from'].isoformat() if d.get('date_from') else None,
+            'date_to': d['date_to'].isoformat() if d.get('date_to') else None,
+        }

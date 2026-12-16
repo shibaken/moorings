@@ -755,3 +755,21 @@ class UpdateLogAdmin(admin.ModelAdmin):
 class VesselLicenceAdmin(admin.ModelAdmin):
     list_display = ('id','vessel_rego','licence_id','licence_type','start_date','expiry_date','status')
     search_fields = ('vessel_rego','licence_id',)
+
+
+@admin.register(models.EmailReportRequest)
+class EmailReportRequestAdmin(admin.ModelAdmin):
+    """Read only: requests are created on the Email Reports page and updated by the cron job."""
+    list_display = ('id', 'report_type', 'file_format', 'requested_email', 'status', 'error', 'row_count', 'created', 'started_at', 'finished_at')
+    list_filter = ('status', 'report_type')
+    search_fields = ('requested_email',)
+    ordering = ('-id',)
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

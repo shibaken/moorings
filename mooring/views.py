@@ -10,6 +10,7 @@ from django.db.models import Q
 from django.http import Http404, HttpResponse, JsonResponse, HttpResponseRedirect
 from django.shortcuts import render, get_object_or_404, redirect
 from django.urls import reverse
+from django.utils.html import escape
 from django.core.serializers.json import DjangoJSONEncoder
 from django.views.generic.base import View, TemplateView
 from django.views.generic import ListView, DetailView, CreateView, UpdateView, DeleteView, FormView
@@ -68,6 +69,7 @@ from mooring.models import (MooringArea,
 
 from mooring.serialisers import AdmissionsBookingSerializer, AdmissionsLineSerializer
 from mooring import emails
+from mooring import email_reports
 # Ledger 
 # from ledger.accounts.models import EmailUser, Address
 # from ledger.payments.models import Invoice
@@ -333,6 +335,78 @@ class DashboardView(UserPassesTestMixin, TemplateView):
 
     def test_func(self):
         return is_officer(self.request.user)
+
+
+class EmailReportsView(UserPassesTestMixin, TemplateView):
+    """Staff page to request a report by email. The cron job builds and sends it
+    (mooring/email_reports.py)."""
+    template_name = 'mooring/dash/email_reports.html'
+
+    def test_func(self):
+        return is_officer(self.request.user)
+
+    def build_forms(self, data=None, report_type=None):
+        """Forms of the page. Posted data goes only to the common form and the
+        form of the chosen report, so the other panels never show errors."""
+        groups = email_reports.user_mooring_groups(self.request.user)
+        common_form = app_forms.EmailReportCommonForm(data, max_rows_limit=settings.EMAIL_REPORTS_MAX_ROWS)
+
+        def bound(key):
+            return data if key == report_type else None
+
+        report_forms = {
+            'closure': app_forms.ClosureReportForm(
+                bound('closure'), prefix='closure',
+                location_choices=email_reports.location_choices(groups),
+                reason_choices=email_reports.closure_reason_choices(groups),
+            ),
+        }
+        return groups, common_form, report_forms
+
+    def render_page(self, groups, common_form, report_forms, selected):
+        return self.render_to_response(self.get_context_data(
+            has_groups=bool(groups),
+            common_form=common_form,
+            report_forms=report_forms,
+            report_types=[(key, dict(models.EmailReportRequest.REPORT_TYPE_CHOICES)[key]) for key in report_forms],
+            selected=selected,
+        ))
+
+    def get(self, request, *args, **kwargs):
+        groups, common_form, report_forms = self.build_forms()
+        return self.render_page(groups, common_form, report_forms, 'closure')
+
+    def post(self, request, *args, **kwargs):
+        report_type = request.POST.get('report_type')
+        groups, common_form, report_forms = self.build_forms(request.POST, report_type)
+        report_form = report_forms.get(report_type)
+        if report_form is None:
+            messages.error(request, 'Unknown report type.')
+            return HttpResponseRedirect(reverse('dash-email-reports'))
+        # Validate both forms so that all errors are shown at once
+        common_valid = common_form.is_valid()
+        report_valid = report_form.is_valid()
+        if not (common_valid and report_valid):
+            return self.render_page(groups, common_form, report_forms, report_type)
+
+        report_name = dict(models.EmailReportRequest.REPORT_TYPE_CHOICES)[report_type]
+        values = {
+            'requested_by_id': request.user.id,
+            'report_type': report_type,
+            'file_format': common_form.cleaned_data['file_format'],
+            'max_rows': common_form.cleaned_data['max_rows'],
+            'filters': report_form.filters(),
+        }
+        # Same request still waiting or running: do not queue it twice
+        already_queued = models.EmailReportRequest.objects.filter(
+            status__in=[models.EmailReportRequest.STATUS_PENDING, models.EmailReportRequest.STATUS_RUNNING], **values
+        ).exists()
+        if already_queued:
+            messages.info(request, '{} Report for {} is already in progress.'.format(report_name, escape(request.user.email)))
+        else:
+            models.EmailReportRequest.objects.create(requested_email=request.user.email, **values)
+            messages.success(request, '{} Report will be emailed to {} when ready.'.format(report_name, escape(request.user.email)))
+        return HttpResponseRedirect(reverse('dash-email-reports'))
 
 def abort_booking_view(request, *args, **kwargs):
     try:
