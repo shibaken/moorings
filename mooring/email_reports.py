@@ -8,15 +8,17 @@ import io
 import logging
 from datetime import date, datetime, time, timedelta
 
+import decouple
 import xlsxwriter
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Q
+from django.template.loader import get_template
 from django.utils import timezone
 from ledger_api_client.ledger_models import EmailUserRO
 
 from mooring import models
-from mooring.emails import sendHtmlEmail
+from mooring.emails import TemplateEmailBase
 
 logger = logging.getLogger(__name__)
 
@@ -236,6 +238,27 @@ def build_file(report, file_format):
 
 
 # ---------------------------------------------------------------------------
+# Email
+# ---------------------------------------------------------------------------
+
+def send_report_email(to_address, subject, context, attachment):
+    """Send the report the same way as emails.sendHtmlEmail with the
+    'system-oim' layout, but return the real result of wagov_utils
+    TemplateEmailBase.send(): False = EMAIL_DELIVERY is off, None = sending
+    failed, otherwise sent. (sendHtmlEmail returns True also when sending failed.)"""
+    to = [to_address]
+    override_email = decouple.config('OVERRIDE_EMAIL', default=None)
+    if override_email is not None:
+        to = override_email.split(',')
+    context = dict(context)
+    context['version'] = settings.VERSION_NO
+    context['body'] = get_template('mooring/email/email_report.html').render(context)
+    email_obj = TemplateEmailBase(subject=subject, html_template='mooring/email/base_email-oim.html')
+    email_obj.txt_template = 'mooring/email/html_only.txt'
+    return email_obj.send(to, from_address=settings.DEFAULT_FROM_EMAIL, context=context, attachments=[attachment])
+
+
+# ---------------------------------------------------------------------------
 # Queue processing (called by the cron job)
 # ---------------------------------------------------------------------------
 
@@ -285,19 +308,17 @@ def process_request(report_request):
             'truncated': report.truncated,
             'max_rows': report_request.max_rows,
         }
-        sent = sendHtmlEmail(
-            [report_request.requested_email],
+        result = send_report_email(
+            report_request.requested_email,
             'Mooring Booking - {} Report'.format(report.name),
             context,
-            'mooring/email/email_report.html',
-            None, None, None,
-            'system-oim',
-            attachments=[(filename, content, mime)],
+            (filename, content, mime),
         )
+        if result is None:
+            raise ReportError('Email could not be sent (see the email log)')
         report_request.status = Request.STATUS_COMPLETED
         report_request.row_count = len(report.rows)
-        # sendHtmlEmail returns False when EMAIL_DELIVERY is off
-        report_request.error = '' if sent else 'Email delivery is off'
+        report_request.error = 'Email delivery is off' if result is False else ''
     except Exception as e:
         logger.exception('Email report request %s failed', report_request.id)
         report_request.status = Request.STATUS_FAILED
