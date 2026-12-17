@@ -1,6 +1,7 @@
 from io import BytesIO
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 
 from mooring import pdf
 from mooring import models
@@ -25,6 +26,7 @@ from ledger_api_client.ledger_models import EmailUserRO as EmailUser
 
 import datetime
 import hashlib
+import mimetypes
 import requests
 from django.contrib.auth import get_user_model
 User = get_user_model()
