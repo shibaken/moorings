@@ -7,6 +7,7 @@ from crispy_forms.helper import FormHelper
 from crispy_forms.layout import Layout, Submit, HTML, Fieldset, MultiField, Div, Button
 from django.forms import Form, ModelForm, ChoiceField, FileField, CharField, Textarea, ClearableFileInput, HiddenInput, Field, RadioSelect, ModelChoiceField, Select, CheckboxInput
 from django.utils.safestring import mark_safe
+from django.utils import timezone
 from django.core.validators import MaxValueValidator
 import re
 
@@ -555,4 +556,50 @@ class ClosureReportForm(forms.Form):
             'reason': d.get('reason'),
             'date_from': d['date_from'].isoformat() if d.get('date_from') else None,
             'date_to': d['date_to'].isoformat() if d.get('date_to') else None,
+        }
+
+
+def _local_today():
+    return timezone.localdate()
+
+
+class BookingReportForm(forms.Form):
+    STATUS_CHOICES = (
+        ('confirmed', 'Confirmed'),
+        ('temporary', 'Temporary reservation'),
+        ('cancelled', 'Cancelled'),
+        ('all', 'All'),
+    )
+    location = forms.TypedChoiceField(label='Location', coerce=int, empty_value=None, required=False)
+    status = forms.ChoiceField(label='Booking Status', choices=STATUS_CHOICES, initial='confirmed')
+    date_from = forms.DateField(label='Stay From', required=False, initial=_local_today,
+                                widget=forms.DateInput(attrs={'type': 'date'}, format='%Y-%m-%d'))
+    date_to = forms.DateField(label='Stay To', required=False, widget=forms.DateInput(attrs={'type': 'date'}, format='%Y-%m-%d'))
+    overlapping_only = forms.BooleanField(label='Overlapping bookings only', required=False,
+                                          help_text='Confirmed bookings that overlap another booking on the same mooring.')
+
+    def __init__(self, *args, **kwargs):
+        location_choices = kwargs.pop('location_choices')
+        super(BookingReportForm, self).__init__(*args, **kwargs)
+        self.fields['location'].choices = [('', 'All')] + list(location_choices)
+        _add_bootstrap_classes(self)
+        self.fields['overlapping_only'].widget.attrs['class'] = 'form-check-input'
+
+    def clean(self):
+        cleaned_data = super(BookingReportForm, self).clean()
+        _check_date_order(self, 'date_from', 'date_to')
+        if cleaned_data.get('overlapping_only'):
+            # Only confirmed bookings can be a double booking
+            cleaned_data['status'] = 'confirmed'
+        return cleaned_data
+
+    def filters(self):
+        """Validated data as JSON-safe values for EmailReportRequest.filters."""
+        d = self.cleaned_data
+        return {
+            'location': d.get('location'),
+            'status': d.get('status'),
+            'date_from': d['date_from'].isoformat() if d.get('date_from') else None,
+            'date_to': d['date_to'].isoformat() if d.get('date_to') else None,
+            'overlapping_only': bool(d.get('overlapping_only')),
         }

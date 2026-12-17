@@ -360,6 +360,10 @@ class EmailReportsView(UserPassesTestMixin, TemplateView):
                 location_choices=email_reports.location_choices(groups),
                 reason_choices=email_reports.closure_reason_choices(groups),
             ),
+            'booking': app_forms.BookingReportForm(
+                bound('booking'), prefix='booking',
+                location_choices=email_reports.location_choices(groups),
+            ),
         }
         return groups, common_form, report_forms
 

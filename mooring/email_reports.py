@@ -160,8 +160,158 @@ def build_closure_report(filters, groups, max_rows):
     return Report('Closure', header, rows, truncated, filter_lines)
 
 
+# ---------------------------------------------------------------------------
+# Booking Report
+# ---------------------------------------------------------------------------
+
+# A booking row (MooringsiteBooking) keeps its own booking_type after payment;
+# only the parent Booking changes. So the parent Booking decides the status.
+BOOKING_STATUS_FILTERS = {
+    # Booking.BOOKING_TYPE_CHOICES: 0 Reception, 1 Internet, 2 Black booking
+    'confirmed': Q(booking__booking_type__in=[0, 1, 2], booking__is_canceled=False),
+    'temporary': Q(booking__booking_type=3),
+    'cancelled': Q(booking__booking_type=4),
+    'all': Q(),
+}
+BOOKING_STATUS_NAMES = {
+    'confirmed': 'Confirmed',
+    'temporary': 'Temporary reservation',
+    'cancelled': 'Cancelled',
+    'all': 'All',
+}
+TEMPORARY_RESERVATION = 3
+
+
+def row_period(row):
+    """(start, end, no_time) of a booking row. Rows made by the older booking
+    code have only a date: they count as that whole local day."""
+    if row.from_dt and row.to_dt:
+        return row.from_dt, row.to_dt, False
+    return day_start(row.date), day_start(row.date + timedelta(days=1)), True
+
+
+def rows_in_window(qs, start, end):
+    """Booking rows whose period overlaps [start, end); start or end may be None."""
+    timed = Q(from_dt__isnull=False, to_dt__isnull=False)
+    date_only = Q(from_dt__isnull=True) | Q(to_dt__isnull=True)
+    if start:
+        timed &= Q(to_dt__gt=start)
+        date_only &= Q(date__gte=timezone.localtime(start).date())
+    if end:
+        timed &= Q(from_dt__lt=end)
+        date_only &= Q(date__lt=timezone.localtime(end).date())
+    return qs.filter(timed | date_only)
+
+
+def overlapping_references(rows):
+    """For each row id: references of Confirmed rows of OTHER bookings on the
+    same mooring site whose period overlaps it. All Confirmed rows are
+    searched, not only the rows in the report."""
+    if not rows:
+        return {}
+    periods = {r.id: row_period(r) for r in rows}
+    window_start = min(p[0] for p in periods.values())
+    window_end = max(p[1] for p in periods.values())
+    candidates = rows_in_window(
+        models.MooringsiteBooking.objects.filter(
+            BOOKING_STATUS_FILTERS['confirmed'],
+            campsite_id__in={r.campsite_id for r in rows},
+        ),
+        window_start, window_end,
+    ).select_related('booking')
+
+    by_site = {}
+    for c in candidates:
+        by_site.setdefault(c.campsite_id, []).append((row_period(c), c.booking_id, c.booking.confirmation_number))
+
+    result = {}
+    for r in rows:
+        start, end, _ = periods[r.id]
+        refs = []
+        for (c_start, c_end, _), booking_id, reference in by_site.get(r.campsite_id, []):
+            # Strict overlap: periods that only touch are not a double booking
+            if booking_id != r.booking_id and c_start < end and start < c_end and reference not in refs:
+                refs.append(reference)
+        result[r.id] = refs
+    return result
+
+
+def build_booking_report(filters, groups, max_rows):
+    qs = models.MooringsiteBooking.objects.filter(
+        booking__isnull=False,
+        campsite__mooringarea__in=rental_moorings(groups),
+    ).select_related('campsite__mooringarea__park', 'booking')
+
+    location_name = 'All'
+    if filters.get('location'):
+        qs = qs.filter(campsite__mooringarea__park_id=filters['location'])
+        location_name = dict(location_choices(groups)).get(filters['location'], 'Not in your mooring groups')
+
+    overlapping_only = bool(filters.get('overlapping_only'))
+    status = 'confirmed' if overlapping_only else (filters.get('status') or 'confirmed')
+    qs = qs.filter(BOOKING_STATUS_FILTERS[status])
+
+    date_from = parse_date(filters.get('date_from'))
+    date_to = parse_date(filters.get('date_to'))
+    qs = rows_in_window(
+        qs,
+        day_start(date_from) if date_from else None,
+        day_start(date_to + timedelta(days=1)) if date_to else None,
+    )
+    qs = qs.order_by('campsite__mooringarea__park__name', 'campsite__mooringarea__name', 'from_dt', 'date', 'id')
+
+    if overlapping_only:
+        # Every row has to be checked before the limit is applied
+        all_rows = list(qs)
+        overlaps = overlapping_references(all_rows)
+        matching = [r for r in all_rows if overlaps[r.id]]
+        booking_rows, truncated = matching[:max_rows], len(matching) > max_rows
+    else:
+        booking_rows, truncated = limit_rows(qs, max_rows)
+        overlaps = {}
+
+    # Vessel regos only for the bookings in the file (one query)
+    regos = {}
+    for v in models.BookingVehicleRego.objects.filter(booking_id__in={r.booking_id for r in booking_rows}).order_by('id'):
+        regos.setdefault(v.booking_id, []).append(v.rego)
+
+    header = ['Mooring', 'Location', 'Booking Start', 'Booking End', 'Booking Reference', 'Booking Status',
+              'Customer Name', 'Phone', 'Vessel Rego', 'Date Booked', 'Reservation Expiry', 'Overlaps With', 'Note']
+    rows = []
+    for r in booking_rows:
+        booking = r.booking
+        details = booking.details if isinstance(booking.details, dict) else {}
+        start, end, no_time = row_period(r)
+        name = '{} {}'.format(details.get('first_name') or '', details.get('last_name') or '').strip()
+        rows.append([
+            r.campsite.mooringarea.name or '',
+            r.campsite.mooringarea.park.name,
+            format_datetime(start),
+            format_datetime(end),
+            booking.confirmation_number,
+            booking.get_booking_type_display(),
+            name,
+            details.get('phone') or '',
+            ', '.join(regos.get(booking.id, [])),
+            format_datetime(booking.created),
+            format_datetime(booking.expiry_time) if booking.booking_type == TEMPORARY_RESERVATION else '',
+            ', '.join(overlaps.get(r.id, [])),
+            'No time (whole day)' if no_time else '',
+        ])
+
+    filter_lines = [
+        'Location: {}'.format(location_name),
+        'Booking Status: {}'.format(BOOKING_STATUS_NAMES[status]),
+        'Stay From: {}'.format(format_date(date_from) or 'not set'),
+        'Stay To: {}'.format(format_date(date_to) or 'not set'),
+        'Overlapping bookings only: {}'.format('Yes' if overlapping_only else 'No'),
+    ]
+    return Report('Booking', header, rows, truncated, filter_lines)
+
+
 REPORT_BUILDERS = {
     'closure': build_closure_report,
+    'booking': build_booking_report,
 }
 
 
