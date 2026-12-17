@@ -383,7 +383,12 @@ class EmailReportsView(UserPassesTestMixin, TemplateView):
 
     def get(self, request, *args, **kwargs):
         groups, common_form, report_forms = self.build_forms()
-        return self.render_page(groups, common_form, report_forms, 'closure')
+        # ?type=<report type> keeps the chosen report after a request (see post);
+        # an unknown or missing value shows the first report.
+        selected = request.GET.get('type')
+        if selected not in report_forms:
+            selected = next(iter(report_forms))
+        return self.render_page(groups, common_form, report_forms, selected)
 
     def post(self, request, *args, **kwargs):
         report_type = request.POST.get('report_type')
@@ -419,7 +424,7 @@ class EmailReportsView(UserPassesTestMixin, TemplateView):
             models.EmailReportRequest.objects.create(requested_email=request.user.email, **values)
             messages.success(request, '{} Report will be emailed to {} when ready.<br>{}'.format(
                 report_name, escape(request.user.email), escape(sentence)))
-        return HttpResponseRedirect(reverse('dash-email-reports'))
+        return HttpResponseRedirect('{}?type={}'.format(reverse('dash-email-reports'), report_type))
 
 def abort_booking_view(request, *args, **kwargs):
     try:
