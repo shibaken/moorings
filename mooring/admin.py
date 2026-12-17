@@ -268,8 +268,10 @@ class BookingAdmin(admin.ModelAdmin):
         'created'
     )
     ordering = ('-id',)
-    # campsites__...: also find a booking by any of its booked moorings, not only the first one
-    search_fields = ('mooringarea__name', 'campsites__campsite__mooringarea__name', 'customer','id','admission_payment','cost_total')
+    # campsites__...: also find a booking by any of its booked moorings, not only the first one.
+    # customer is a ForeignKey to EmailUserRO, which lives in the Ledger database (ledger_db),
+    # so it cannot be searched with a join; the customer name is searched in Booking.details.
+    search_fields = ('mooringarea__name', 'campsites__campsite__mooringarea__name', 'details__first_name', 'details__last_name', 'id', 'admission_payment__id', 'cost_total')
     list_filter = (('mooringarea', FirstMooringListFilter), 'booking_type', 'property_cache_stale',)
     readonly_fields=('created','property_cache','uuid',)
     # first_mooring is a method, so join the mooring here (one query per page, not per row)
