@@ -8,6 +8,7 @@ from crispy_forms.layout import Layout, Submit, HTML, Fieldset, MultiField, Div,
 from django.forms import Form, ModelForm, ChoiceField, FileField, CharField, Textarea, ClearableFileInput, HiddenInput, Field, RadioSelect, ModelChoiceField, Select, CheckboxInput
 from django.utils.safestring import mark_safe
 from django.utils import timezone
+from datetime import timedelta
 from django.core.validators import MaxValueValidator
 import re
 
@@ -602,4 +603,44 @@ class BookingReportForm(forms.Form):
             'date_from': d['date_from'].isoformat() if d.get('date_from') else None,
             'date_to': d['date_to'].isoformat() if d.get('date_to') else None,
             'overlapping_only': bool(d.get('overlapping_only')),
+        }
+
+
+def _local_today_minus_30_days():
+    return timezone.localdate() - timedelta(days=30)
+
+
+class AdmissionsReportForm(forms.Form):
+    STATUS_CHOICES = (
+        ('confirmed', 'Confirmed'),
+        ('incomplete', 'In-complete'),
+        ('cancelled', 'Cancelled'),
+        ('all', 'All'),
+    )
+    location = forms.TypedChoiceField(label='Location', coerce=int, empty_value=None, required=False)
+    status = forms.ChoiceField(label='Status', choices=STATUS_CHOICES, initial='confirmed')
+    # Pre-filled with 30 days ago to keep the default file small; clear it for all history
+    date_from = forms.DateField(label='Arrival From', required=False, initial=_local_today_minus_30_days,
+                                widget=forms.DateInput(attrs={'type': 'date'}, format='%Y-%m-%d'))
+    date_to = forms.DateField(label='Arrival To', required=False, widget=forms.DateInput(attrs={'type': 'date'}, format='%Y-%m-%d'))
+
+    def __init__(self, *args, **kwargs):
+        location_choices = kwargs.pop('location_choices')
+        super(AdmissionsReportForm, self).__init__(*args, **kwargs)
+        self.fields['location'].choices = [('', 'All')] + list(location_choices)
+        _add_bootstrap_classes(self)
+
+    def clean(self):
+        cleaned_data = super(AdmissionsReportForm, self).clean()
+        _check_date_order(self, 'date_from', 'date_to')
+        return cleaned_data
+
+    def filters(self):
+        """Validated data as JSON-safe values for EmailReportRequest.filters."""
+        d = self.cleaned_data
+        return {
+            'location': d.get('location'),
+            'status': d.get('status'),
+            'date_from': d['date_from'].isoformat() if d.get('date_from') else None,
+            'date_to': d['date_to'].isoformat() if d.get('date_to') else None,
         }

@@ -7,6 +7,7 @@ import csv
 import io
 import logging
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 
 import decouple
 import xlsxwriter
@@ -331,9 +332,125 @@ def describe_booking(filters, groups):
     return sentence + '.'
 
 
+# ---------------------------------------------------------------------------
+# Admissions Report
+# ---------------------------------------------------------------------------
+
+# AdmissionsBooking.BOOKING_TYPE_CHOICES: 0 Reception, 1 Internet, 2 Black booking,
+# 3 In-complete booking, 4 Cancelled booking
+ADMISSIONS_STATUS_TYPES = {
+    'confirmed': [0, 1, 2],
+    'incomplete': [3],
+    'cancelled': [4],
+    'all': None,
+}
+ADMISSIONS_STATUS_PHRASES = {
+    'confirmed': 'Confirmed daily admissions',
+    'incomplete': 'Incomplete daily admissions',
+    'cancelled': 'Cancelled daily admissions',
+    'all': 'All daily admissions',
+}
+
+
+def admissions_location_choices(groups):
+    """(id, text) of admission locations of the mooring groups."""
+    locations = models.AdmissionsLocation.objects.filter(mooring_group__in=groups).order_by('text')
+    return [(l.id, l.text) for l in locations]
+
+
+def build_admissions_report(filters, groups, max_rows):
+    # The location is on each AdmissionsLine. Admissions bought together with a
+    # mooring booking have no AdmissionsBooking.location, so both are checked.
+    allowed = [lid for lid, _ in admissions_location_choices(groups)]
+    qs = models.AdmissionsBooking.objects.filter(Q(admissionsline__location_id__in=allowed) | Q(location_id__in=allowed))
+
+    if filters.get('location'):
+        qs = qs.filter(Q(admissionsline__location_id=filters['location']) | Q(location_id=filters['location']))
+
+    status = filters.get('status') or 'confirmed'
+    if ADMISSIONS_STATUS_TYPES[status] is not None:
+        qs = qs.filter(booking_type__in=ADMISSIONS_STATUS_TYPES[status])
+
+    # At least one line with an arrival date in the range (both conditions in
+    # one filter() call so that they apply to the same line)
+    date_from = parse_date(filters.get('date_from'))
+    date_to = parse_date(filters.get('date_to'))
+    arrival = {}
+    if date_from:
+        arrival['admissionsline__arrivalDate__gte'] = date_from
+    if date_to:
+        arrival['admissionsline__arrivalDate__lte'] = date_to
+    if arrival:
+        qs = qs.filter(**arrival)
+
+    qs = qs.distinct().order_by('-created', '-id').select_related('location').prefetch_related('admissionsline_set__location')
+    admissions, truncated = limit_rows(qs, max_rows)
+
+    # Customer names are in Ledger (EmailUserRO, ledger_db): one query for all rows
+    customer_ids = {a.customer_id for a in admissions if a.customer_id}
+    names = {u.id: '{} {}'.format(u.first_name or '', u.last_name or '').strip()
+             for u in EmailUserRO.objects.filter(id__in=customer_ids)}
+    # Mooring bookings that include the admission (Booking.admission_payment)
+    mooring_bookings = {}
+    for admission_id, booking_id in models.Booking.objects.filter(
+            admission_payment_id__in=[a.id for a in admissions]).values_list('admission_payment_id', 'id').order_by('id'):
+        mooring_bookings.setdefault(admission_id, []).append('PS{}'.format(booking_id))
+
+    header = ['Reference', 'Location', 'Arrival Dates', 'Overnight', 'Adults', 'Concessions', 'Children', 'Infants',
+              'Vessel Rego', 'Total Cost', 'Status', 'Customer Name', 'Mobile', 'Created', 'Mooring Booking']
+    rows = []
+    for a in admissions:
+        lines = sorted(a.admissionsline_set.all(), key=lambda l: (l.arrivalDate, l.id))
+        locations = []
+        for l in lines:
+            if l.location and l.location.text not in locations:
+                locations.append(l.location.text)
+        if not locations and a.location:
+            locations.append(a.location.text)
+        rows.append([
+            a.confirmation_number,
+            ', '.join(locations),
+            ', '.join(format_date(l.arrivalDate) for l in lines),
+            'Yes' if any(l.overnightStay for l in lines) else 'No',
+            a.noOfAdults,
+            a.noOfConcessions,
+            a.noOfChildren,
+            a.noOfInfants,
+            a.vesselRegNo or '',
+            a.totalCost,
+            a.get_booking_type_display(),
+            names.get(a.customer_id, ''),
+            a.mobile or '',
+            format_datetime(a.created),
+            ', '.join(mooring_bookings.get(a.id, [])),
+        ])
+
+    return Report('Admissions', header, rows, truncated, describe_admissions(filters, groups))
+
+
+def describe_admissions(filters, groups):
+    status = filters.get('status') or 'confirmed'
+    if filters.get('location'):
+        location = dict(admissions_location_choices(groups)).get(filters['location'], 'a location outside your mooring groups')
+    else:
+        location = 'all admission locations of your mooring groups'
+    date_from = format_date(parse_date(filters.get('date_from')))
+    date_to = format_date(parse_date(filters.get('date_to')))
+    if date_from and date_to:
+        dates = 'between {} and {}'.format(date_from, date_to)
+    elif date_from:
+        dates = 'on or after {}'.format(date_from)
+    elif date_to:
+        dates = 'on or before {}'.format(date_to)
+    else:
+        dates = 'at any time'
+    return '{} in {}, with an arrival date {}.'.format(ADMISSIONS_STATUS_PHRASES[status], location, dates)
+
+
 REPORT_BUILDERS = {
     'closure': build_closure_report,
     'booking': build_booking_report,
+    'admissions': build_admissions_report,
 }
 
 # One sentence that says what the report contains, with the chosen filter
@@ -341,6 +458,7 @@ REPORT_BUILDERS = {
 REPORT_DESCRIBERS = {
     'closure': describe_closure,
     'booking': describe_booking,
+    'admissions': describe_admissions,
 }
 
 
@@ -380,6 +498,24 @@ REPORT_DESCRIPTIONS = {
             ('Note', '"No time (whole day)": an older booking stored with a date only; it counts as the whole day.'),
         ],
     },
+    'admissions': {
+        'summary': 'One row per daily admission (AD number), bought on its own or together with a mooring booking: '
+                   'arrival dates, number of people, cost and customer.',
+        'columns': [
+            ('Reference', 'AD number of the admission.'),
+            ('Location', 'Admission location(s) of the arrival dates.'),
+            ('Arrival Dates', 'All arrival dates of the admission.'),
+            ('Overnight', 'Yes when at least one arrival date includes an overnight stay.'),
+            ('Adults / Concessions / Children / Infants', 'Number of people.'),
+            ('Vessel Rego', 'Vessel registration entered for the admission.'),
+            ('Total Cost', 'Total cost of the admission.'),
+            ('Status', 'Status of the admission, e.g. Internet booking.'),
+            ('Customer Name', 'Name of the customer account (from Ledger).'),
+            ('Mobile', 'Mobile number entered for the admission.'),
+            ('Created', 'When the admission was created.'),
+            ('Mooring Booking', 'PS number of the mooring booking the admission was bought with; empty when bought on its own.'),
+        ],
+    },
 }
 
 
@@ -388,7 +524,7 @@ REPORT_DESCRIPTIONS = {
 # ---------------------------------------------------------------------------
 
 def is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
 
 
 def build_excel(report):
@@ -405,7 +541,7 @@ def build_excel(report):
     for row_index, row in enumerate(report.rows, start=1):
         for col, value in enumerate(row):
             if is_number(value):
-                worksheet.write_number(row_index, col, value)
+                worksheet.write_number(row_index, col, float(value))
                 text_length = len(str(value))
             else:
                 text = '' if value is None else str(value)
