@@ -1,5 +1,6 @@
 from django.contrib.gis import admin
 from django.contrib.admin import AdminSite
+from django.contrib.admin import RelatedFieldListFilter as AdminRelatedFieldListFilter
 
 from ledger_api_client.ledger_models import EmailUserRO as EmailUser
 from copy import deepcopy
@@ -188,8 +189,34 @@ class BookingInvoiceInline(admin.TabularInline):
     extra = 0
 
 class MooringsiteBookingInline(admin.TabularInline):
+    """The items of a booking (one row per mooring site and period). Read only:
+    changing them here would not update the booking and its availability."""
     model = models.MooringsiteBooking
     extra = 0
+    fields = ('campsite', 'mooring', 'from_dt', 'to_dt', 'date', 'booking_period_option', 'amount', 'booking_type')
+    readonly_fields = fields
+    can_delete = False
+    verbose_name = 'booked mooring site'
+    verbose_name_plural = 'booked mooring sites (the moorings and periods of this booking)'
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related('campsite__mooringarea', 'booking_period_option').order_by('from_dt', 'date', 'id')
+
+    def mooring(self, obj):
+        return obj.campsite.mooringarea.name if obj.campsite_id else ''
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+class FirstMooringListFilter(AdminRelatedFieldListFilter):
+    """Booking.mooringarea holds only the mooring of the first item added to the cart."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.title = 'first mooring (cart)'
 
 @admin.register(models.MooringsiteRateLog)
 class MooringsiteRateLogAdmin(admin.ModelAdmin):
@@ -230,7 +257,7 @@ class BookingAdmin(admin.ModelAdmin):
         'arrival',
         'departure',
         'booking_type',
-        'mooringarea',
+        'first_mooring',
         'cancelation_time',
         'legacy_id',
         'legacy_name',
@@ -241,13 +268,29 @@ class BookingAdmin(admin.ModelAdmin):
         'created'
     )
     ordering = ('-id',)
-    search_fields = ('mooringarea__name', 'customer','id','admission_payment','cost_total')
-    list_filter = ('mooringarea', 'booking_type', 'property_cache_stale',)
+    # campsites__...: also find a booking by any of its booked moorings, not only the first one
+    search_fields = ('mooringarea__name', 'campsites__campsite__mooringarea__name', 'customer','id','admission_payment','cost_total')
+    list_filter = (('mooringarea', FirstMooringListFilter), 'booking_type', 'property_cache_stale',)
     readonly_fields=('created','property_cache','uuid',)
+    # first_mooring is a method, so join the mooring here (one query per page, not per row)
+    list_select_related = ('mooringarea',)
     inlines = [
+        MooringsiteBookingInline,
         BookingInvoiceInline,
         BookingVehicleRegoInline,
     ]
+
+    @admin.display(description='First mooring (cart)', ordering='mooringarea__name')
+    def first_mooring(self, obj):
+        return obj.mooringarea.name if obj.mooringarea else ''
+
+    def get_form(self, request, obj=None, **kwargs):
+        form = super().get_form(request, obj, **kwargs)
+        if 'mooringarea' in form.base_fields:
+            form.base_fields['mooringarea'].label = 'First mooring (cart)'
+            form.base_fields['mooringarea'].help_text = ('Mooring of the first item added to the cart. '
+                                                         'The booked moorings and periods are listed under "booked mooring sites".')
+        return form
 
     def has_add_permission(self, request, obj=None):
         return False
