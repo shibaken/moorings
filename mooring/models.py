@@ -2414,6 +2414,9 @@ class Reason(models.Model):
         ordering = ('id',)
         abstract = True
 
+    def __str__(self):
+        return self.text
+
     def save(self, *args, **kwargs):
         if self.mooring_group == None:
             raise ValidationError("Mooring Group required, please select from list.")
