@@ -2,11 +2,16 @@ Hello,<br>
 <br>
 The {{ report_name }} Report you requested is attached.<br>
 <br>
-<b>Filters:</b><br>
-{% for line in filter_lines %}{{ line }}<br>
-{% endfor %}
+<b>{{ sentence }}</b><br>
 <br>
 Rows: {{ row_count }}<br>
 {% if truncated %}
 <b>Only the first {{ max_rows }} rows are included.</b> Narrow the filters or raise "# Records for Report" to get the rest.<br>
+{% endif %}
+{% if columns %}
+<br>
+<b>Columns:</b><br>
+<table>
+{% for column, meaning in columns %}<tr><td valign="top"><b>{{ column }}</b></td><td>{{ meaning }}</td></tr>
+{% endfor %}</table>
 {% endif %}

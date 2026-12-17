@@ -36,12 +36,13 @@ class ReportError(Exception):
 class Report(object):
     """Rows of one report, ready to be written to a file."""
 
-    def __init__(self, name, header, rows, truncated, filter_lines):
+    def __init__(self, name, header, rows, truncated, sentence):
         self.name = name
         self.header = header
         self.rows = rows
         self.truncated = truncated
-        self.filter_lines = filter_lines
+        # What this report contains, with the chosen filter values (see describe())
+        self.sentence = sentence
 
 
 # ---------------------------------------------------------------------------
@@ -90,6 +91,25 @@ def limit_rows(rows, max_rows):
     return rows[:max_rows], len(rows) > max_rows
 
 
+def location_phrase(filters, groups):
+    if not filters.get('location'):
+        return 'all locations of your mooring groups'
+    return dict(location_choices(groups)).get(filters['location'], 'a location outside your mooring groups')
+
+
+def period_phrase(filters):
+    """The chosen From / To dates in words."""
+    date_from = format_date(parse_date(filters.get('date_from')))
+    date_to = format_date(parse_date(filters.get('date_to')))
+    if date_from and date_to:
+        return 'overlapping {} to {}'.format(date_from, date_to)
+    if date_from:
+        return 'on or after {}'.format(date_from)
+    if date_to:
+        return 'on or before {}'.format(date_to)
+    return 'at any time'
+
+
 # ---------------------------------------------------------------------------
 # Closure Report
 # ---------------------------------------------------------------------------
@@ -112,16 +132,10 @@ def build_closure_report(filters, groups, max_rows):
         campground__in=rental_moorings(groups),
     ).select_related('campground__park', 'closure_reason')
 
-    location_name = 'All'
     if filters.get('location'):
         qs = qs.filter(campground__park_id=filters['location'])
-        location_name = dict(location_choices(groups)).get(filters['location'], 'Not in your mooring groups')
-
-    reason_name = 'All'
     if filters.get('reason'):
         qs = qs.filter(closure_reason_id=filters['reason'])
-        reason = models.ClosureReason.objects.filter(id=filters['reason']).first()
-        reason_name = reason.text if reason else 'Unknown'
 
     # Closures whose period overlaps the selected dates. A closure without an
     # end counts as its start moment only (same as the customer availability).
@@ -151,13 +165,15 @@ def build_closure_report(filters, groups, max_rows):
             format_datetime(c.updated_on),
         ])
 
-    filter_lines = [
-        'Location: {}'.format(location_name),
-        'Reason: {}'.format(reason_name),
-        'Closure From: {}'.format(format_date(date_from) or 'not set'),
-        'Closure To: {}'.format(format_date(date_to) or 'not set'),
-    ]
-    return Report('Closure', header, rows, truncated, filter_lines)
+    return Report('Closure', header, rows, truncated, describe_closure(filters, groups))
+
+
+def describe_closure(filters, groups):
+    reason = 'any reason'
+    if filters.get('reason'):
+        r = models.ClosureReason.objects.filter(id=filters['reason']).first()
+        reason = 'reason "{}"'.format(r.text) if r else 'an unknown reason'
+    return 'Closures of rental moorings in {}, {}, {}.'.format(location_phrase(filters, groups), reason, period_phrase(filters))
 
 
 # ---------------------------------------------------------------------------
@@ -173,11 +189,11 @@ BOOKING_STATUS_FILTERS = {
     'cancelled': Q(booking__booking_type=4),
     'all': Q(),
 }
-BOOKING_STATUS_NAMES = {
-    'confirmed': 'Confirmed',
-    'temporary': 'Temporary reservation',
-    'cancelled': 'Cancelled',
-    'all': 'All',
+BOOKING_STATUS_PHRASES = {
+    'confirmed': 'Confirmed bookings',
+    'temporary': 'Temporary reservations',
+    'cancelled': 'Cancelled bookings',
+    'all': 'All bookings',
 }
 TEMPORARY_RESERVATION = 3
 
@@ -242,13 +258,10 @@ def build_booking_report(filters, groups, max_rows):
         campsite__mooringarea__in=rental_moorings(groups),
     ).select_related('campsite__mooringarea__park', 'booking')
 
-    location_name = 'All'
     if filters.get('location'):
         qs = qs.filter(campsite__mooringarea__park_id=filters['location'])
-        location_name = dict(location_choices(groups)).get(filters['location'], 'Not in your mooring groups')
 
-    overlapping_only = bool(filters.get('overlapping_only'))
-    status = 'confirmed' if overlapping_only else (filters.get('status') or 'confirmed')
+    overlapping_only, status = booking_status(filters)
     qs = qs.filter(BOOKING_STATUS_FILTERS[status])
 
     date_from = parse_date(filters.get('date_from'))
@@ -299,19 +312,74 @@ def build_booking_report(filters, groups, max_rows):
             'No time (whole day)' if no_time else '',
         ])
 
-    filter_lines = [
-        'Location: {}'.format(location_name),
-        'Booking Status: {}'.format(BOOKING_STATUS_NAMES[status]),
-        'Stay From: {}'.format(format_date(date_from) or 'not set'),
-        'Stay To: {}'.format(format_date(date_to) or 'not set'),
-        'Overlapping bookings only: {}'.format('Yes' if overlapping_only else 'No'),
-    ]
-    return Report('Booking', header, rows, truncated, filter_lines)
+    return Report('Booking', header, rows, truncated, describe_booking(filters, groups))
+
+
+def booking_status(filters):
+    """(overlapping_only, status). Only confirmed bookings can be a double booking."""
+    overlapping_only = bool(filters.get('overlapping_only'))
+    status = 'confirmed' if overlapping_only else (filters.get('status') or 'confirmed')
+    return overlapping_only, status
+
+
+def describe_booking(filters, groups):
+    overlapping_only, status = booking_status(filters)
+    sentence = '{} on rental moorings in {}, with a booked period {}'.format(
+        BOOKING_STATUS_PHRASES[status], location_phrase(filters, groups), period_phrase(filters))
+    if overlapping_only:
+        sentence += ', only those that overlap another booking on the same mooring site'
+    return sentence + '.'
 
 
 REPORT_BUILDERS = {
     'closure': build_closure_report,
     'booking': build_booking_report,
+}
+
+# One sentence that says what the report contains, with the chosen filter
+# values. Used in the email and in the message after a request.
+REPORT_DESCRIBERS = {
+    'closure': describe_closure,
+    'booking': describe_booking,
+}
+
+
+def describe(report_type, filters, groups):
+    return REPORT_DESCRIBERS[report_type](filters or {}, groups)
+
+# What each report shows in general. The summary is shown on the page; the
+# column meanings are listed in the email. Keep them in line with the builders.
+REPORT_DESCRIPTIONS = {
+    'closure': {
+        'summary': 'One row per closure (closed period) of a rental mooring: when it starts '
+                   'and ends, the reason and the staff notes. Open periods are not included.',
+        'columns': [
+            ('Mooring', 'Name of the rental mooring.'),
+            ('Location', 'Marine park of the mooring.'),
+            ('Closure Start / Closure End', 'Closed period (Perth time). Closure End is empty when the closure has no end date.'),
+            ('Reason', 'Closure reason chosen by staff.'),
+            ('Details', 'Notes entered by staff.'),
+            ('Created / Last Updated', 'When the closure was added and last changed.'),
+        ],
+    },
+    'booking': {
+        'summary': 'One row per booked period of a rental mooring: which mooring, from when to when, '
+                   'and who booked it. One booking (PS number) has several rows when it covers several '
+                   'moorings or periods. Tick "Overlapping bookings only" to list double bookings.',
+        'columns': [
+            ('Mooring', 'Name of the booked rental mooring.'),
+            ('Location', 'Marine park of the mooring.'),
+            ('Booking Start / Booking End', 'Booked period (Perth time).'),
+            ('Booking Reference', 'PS number of the booking.'),
+            ('Booking Status', 'Status of the booking, e.g. Internet booking.'),
+            ('Customer Name / Phone', 'As entered in the booking.'),
+            ('Vessel Rego', 'Vessel registrations of the booking.'),
+            ('Date Booked', 'When the booking was created.'),
+            ('Reservation Expiry', 'Only for temporary reservations: when the unpaid checkout expires.'),
+            ('Overlaps With', 'Only with "Overlapping bookings only": other bookings on the same mooring site in the same period.'),
+            ('Note', '"No time (whole day)": an older booking stored with a date only; it counts as the whole day.'),
+        ],
+    },
 }
 
 
@@ -453,7 +521,8 @@ def process_request(report_request):
 
         context = {
             'report_name': report.name,
-            'filter_lines': report.filter_lines,
+            'sentence': report.sentence,
+            'columns': REPORT_DESCRIPTIONS.get(report_request.report_type, {}).get('columns', []),
             'row_count': len(report.rows),
             'truncated': report.truncated,
             'max_rows': report_request.max_rows,

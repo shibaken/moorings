@@ -371,8 +371,13 @@ class EmailReportsView(UserPassesTestMixin, TemplateView):
         return self.render_to_response(self.get_context_data(
             has_groups=bool(groups),
             common_form=common_form,
-            report_forms=report_forms,
             report_types=[(key, dict(models.EmailReportRequest.REPORT_TYPE_CHOICES)[key]) for key in report_forms],
+            # (key, name, summary, form) for each report panel
+            report_panels=[
+                (key, dict(models.EmailReportRequest.REPORT_TYPE_CHOICES)[key],
+                 email_reports.REPORT_DESCRIPTIONS[key]['summary'], form)
+                for key, form in report_forms.items()
+            ],
             selected=selected,
         ))
 
@@ -405,11 +410,15 @@ class EmailReportsView(UserPassesTestMixin, TemplateView):
         already_queued = models.EmailReportRequest.objects.filter(
             status__in=[models.EmailReportRequest.STATUS_PENDING, models.EmailReportRequest.STATUS_RUNNING], **values
         ).exists()
+        # What the report will contain, e.g. "Confirmed bookings ... overlapping 2026-12-10 to 2026-12-30."
+        sentence = email_reports.describe(report_type, values['filters'], groups)
         if already_queued:
-            messages.info(request, '{} Report for {} is already in progress.'.format(report_name, escape(request.user.email)))
+            messages.info(request, '{} Report for {} is already in progress.<br>{}'.format(
+                report_name, escape(request.user.email), escape(sentence)))
         else:
             models.EmailReportRequest.objects.create(requested_email=request.user.email, **values)
-            messages.success(request, '{} Report will be emailed to {} when ready.'.format(report_name, escape(request.user.email)))
+            messages.success(request, '{} Report will be emailed to {} when ready.<br>{}'.format(
+                report_name, escape(request.user.email), escape(sentence)))
         return HttpResponseRedirect(reverse('dash-email-reports'))
 
 def abort_booking_view(request, *args, **kwargs):

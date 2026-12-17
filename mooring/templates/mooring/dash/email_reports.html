@@ -41,10 +41,11 @@
             </div>
         </div>
 
-        {% for key, form in report_forms.items %}
+        {% for key, name, summary, form in report_panels %}
         <div class="card mb-3 report-panel" id="panel-{{ key }}">
-            <div class="card-header"><h3 class="mb-0">{% for k, name in report_types %}{% if k == key %}{{ name }}{% endif %}{% endfor %} Report</h3></div>
+            <div class="card-header"><h3 class="mb-0">{{ name }} Report</h3></div>
             <div class="card-body">
+                <p class="text-muted">{{ summary }}</p>
                 {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
                 {% for field in form %}
                 <div class="row mb-3">
@@ -56,7 +57,7 @@
                     </div>
                 </div>
                 {% endfor %}
-                <button type="submit" class="btn btn-primary">Email {% for k, name in report_types %}{% if k == key %}{{ name }}{% endif %}{% endfor %} Report</button>
+                <button type="submit" class="btn btn-primary">Email {{ name }} Report</button>
             </div>
         </div>
         {% endfor %}
