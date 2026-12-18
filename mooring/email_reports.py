@@ -13,7 +13,7 @@ import decouple
 import xlsxwriter
 from django.conf import settings
 from django.db import connection, transaction
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.template.loader import get_template
 from django.utils import timezone
 from ledger_api_client.ledger_models import EmailUserRO
@@ -447,10 +447,143 @@ def describe_admissions(filters, groups):
     return '{} in {}, with an arrival date {}.'.format(ADMISSIONS_STATUS_PHRASES[status], location, dates)
 
 
+# ---------------------------------------------------------------------------
+# Mooring Report
+# ---------------------------------------------------------------------------
+
+OPEN = 0  # BookingRange.BOOKING_RANGE_CHOICES: 0 Open
+STATUS_TODAY_NAMES = {'all': 'any status today', 'open': 'open today', 'closed': 'closed today'}
+
+# Booking rows that make a mooring not free: the same rows the customer
+# availability (utils.get_campsite_availability) treats as taken. The parent
+# Booking decides; a temporary reservation (3) or a type 5 booking counts until
+# its expiry_time has passed (no expiry_time = still counts). `now` is the
+# moment the report is built.
+def occupying_booking(now):
+    return (
+        Q(booking__booking_type__in=[0, 1, 2], booking__is_canceled=False)
+        | (Q(booking__booking_type__in=[3, 5]) & (Q(booking__expiry_time__isnull=True) | Q(booking__expiry_time__gte=now)))
+    )
+
+
+def status_today(moorings, now):
+    """{mooring id: (is_open, current closure or None)} with the rules of
+    MooringArea._is_open and _get_current_closure, read from the database
+    directly (those methods keep their result in the cache for 60 seconds).
+    Closed if a Closed range covers now (it needs an end date); otherwise
+    open if an Open range covers now (no end date allowed); otherwise closed.
+    The current closure is the Closed range covering now with the OLDEST
+    updated_on, as _get_current_closure orders them."""
+    ranges = models.MooringAreaBookingRange.objects.filter(
+        campground__in=moorings, range_start__lte=now,
+    ).filter(Q(range_end__gte=now) | Q(range_end__isnull=True)).select_related('closure_reason').order_by('updated_on', 'id')
+    has_open = set()
+    closures = {}
+    for r in ranges:
+        if r.status == CLOSED and r.range_end is not None:
+            closures.setdefault(r.campground_id, r)  # first = oldest updated_on
+        elif r.status == OPEN:
+            has_open.add(r.campground_id)
+    result = {}
+    for m in moorings:
+        closure = closures.get(m.id)
+        result[m.id] = (closure is None and m.id in has_open, closure)
+    return result
+
+
+def occupancy(moorings, start, end, now):
+    """{mooring id: [(start, text)]} closures and booking rows that overlap
+    [start, end). A closure without an end counts as its start moment only
+    (same as the customer availability)."""
+    found = {}
+    closures = models.MooringAreaBookingRange.objects.filter(status=CLOSED, campground__in=moorings).filter(
+        Q(range_end__isnull=False, range_start__lt=end, range_end__gt=start)
+        | Q(range_end__isnull=True, range_start__gte=start, range_start__lt=end)
+    ).select_related('closure_reason')
+    for c in closures:
+        reason = c.closure_reason.text if c.closure_reason else 'no reason'
+        text = 'Closed ({}) {} to {}'.format(reason, format_datetime(c.range_start), format_datetime(c.range_end) or 'no end')
+        found.setdefault(c.campground_id, []).append((c.range_start, text))
+    rows = rows_in_window(
+        models.MooringsiteBooking.objects.filter(occupying_booking(now), booking__isnull=False, campsite__mooringarea__in=moorings),
+        start, end,
+    ).select_related('booking', 'campsite')
+    for r in rows:
+        r_start, r_end, _ = row_period(r)
+        text = '{} {} to {} ({})'.format(r.booking.confirmation_number, format_datetime(r_start), format_datetime(r_end),
+                                        r.booking.get_booking_type_display())
+        found.setdefault(r.campsite.mooringarea_id, []).append((r_start, text))
+    for items in found.values():
+        items.sort(key=lambda item: item[0])
+    return found
+
+
+def build_mooring_report(filters, groups, max_rows):
+    qs = rental_moorings(groups).select_related('park').annotate(site_count=Count('campsites', distinct=True))
+    if filters.get('location'):
+        qs = qs.filter(park_id=filters['location'])
+    moorings = list(qs.order_by('park__name', 'name', 'id'))
+
+    now = timezone.now()
+    statuses = status_today(moorings, now)
+    wanted = filters.get('status_today') or 'all'
+    if wanted != 'all':
+        moorings = [m for m in moorings if statuses[m.id][0] == (wanted == 'open')]
+
+    date_from = parse_date(filters.get('date_from'))
+    date_to = parse_date(filters.get('date_to'))
+    check_free = bool(date_from and date_to)
+    conflicts = occupancy(moorings, day_start(date_from), day_start(date_to + timedelta(days=1)), now) if check_free else {}
+
+    moorings, truncated = moorings[:max_rows], len(moorings) > max_rows
+
+    header = ['Mooring', 'Location', 'Physical Type', 'Class', 'Mooring Type', 'Vessel Size Limit', 'Vessel Draft Limit',
+              'Vessel Beam Limit', 'Vessel Weight Limit', 'Status Today', 'Current Closure Reason', 'Current Closure End']
+    if check_free:
+        header += ['Free', 'Conflicts']
+    rows = []
+    for m in moorings:
+        is_open, closure = statuses[m.id]
+        row = [
+            m.name or '',
+            m.park.name,
+            m.get_mooring_physical_type_display(),
+            m.get_mooring_class_display(),
+            m.get_mooring_type_display(),
+            m.vessel_size_limit,
+            m.vessel_draft_limit,
+            m.vessel_beam_limit,
+            m.vessel_weight_limit,
+            'Open' if is_open else 'Closed',
+            (closure.closure_reason.text if closure.closure_reason else '') if closure else '',
+            format_datetime(closure.range_end) if closure else '',
+        ]
+        if check_free:
+            if m.site_count == 0:
+                row += ['No site', '']
+            else:
+                items = conflicts.get(m.id, [])
+                row += ['No' if items else 'Yes', '; '.join(text for _, text in items)]
+        rows.append(row)
+
+    return Report('Mooring', header, rows, truncated, describe_mooring(filters, groups))
+
+
+def describe_mooring(filters, groups):
+    sentence = 'Rental moorings in {}, {}'.format(
+        location_phrase(filters, groups), STATUS_TODAY_NAMES[filters.get('status_today') or 'all'])
+    date_from = format_date(parse_date(filters.get('date_from')))
+    date_to = format_date(parse_date(filters.get('date_to')))
+    if date_from and date_to:
+        sentence += ', with Free checked for {} to {}'.format(date_from, date_to)
+    return sentence + '.'
+
+
 REPORT_BUILDERS = {
     'closure': build_closure_report,
     'booking': build_booking_report,
     'admissions': build_admissions_report,
+    'mooring': build_mooring_report,
 }
 
 # One sentence that says what the report contains, with the chosen filter
@@ -459,6 +592,7 @@ REPORT_DESCRIBERS = {
     'closure': describe_closure,
     'booking': describe_booking,
     'admissions': describe_admissions,
+    'mooring': describe_mooring,
 }
 
 
@@ -505,6 +639,25 @@ REPORT_DESCRIPTIONS = {
             'Moorings outside your mooring groups, and private moorings.',
             'Booking rows without a booking.',
             'Bookings cancelled with "Cancel Booking", because that removes their rows.',
+        ],
+    },
+    'mooring': {
+        'summary': 'One row per rental mooring: its type and vessel limits, whether it is open today, and, when '
+                   'Free From and Free To are given, whether it is free (no closure and no booking) on those dates.',
+        'columns': [
+            ('Mooring', 'Name of the rental mooring.'),
+            ('Location', 'Marine park of the mooring.'),
+            ('Physical Type / Class / Mooring Type', 'Settings of the mooring. Mooring Type "Bookable Online" means customers can book it online.'),
+            ('Vessel Size / Draft / Beam / Weight Limit', 'Largest vessel the mooring takes.'),
+            ('Status Today', 'Same rule as the staff Moorings list: Open when an open period covers now and no closed period does.'),
+            ('Current Closure Reason / End', 'The closed period that covers now (empty when open).'),
+            ('Free', 'Only with Free From/To: Yes when no closure and no booking overlaps the dates. Confirmed bookings '
+                     'and temporary reservations that have not expired count as bookings.'),
+            ('Conflicts', 'Only with Free From/To: the closures and bookings that make the mooring not free (Perth time).'),
+        ],
+        'not_included': [
+            'Moorings outside your mooring groups, and private moorings.',
+            'Free does not check prices, booking periods, the advance booking limit, the maximum stay or the vessel limits.',
         ],
     },
     'admissions': {

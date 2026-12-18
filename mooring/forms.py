@@ -644,3 +644,44 @@ class AdmissionsReportForm(forms.Form):
             'date_from': d['date_from'].isoformat() if d.get('date_from') else None,
             'date_to': d['date_to'].isoformat() if d.get('date_to') else None,
         }
+
+
+class MooringReportForm(forms.Form):
+    STATUS_TODAY_CHOICES = (
+        ('all', 'All'),
+        ('open', 'Open'),
+        ('closed', 'Closed'),
+    )
+    MAX_FREE_DAYS = 92
+    location = forms.TypedChoiceField(label='Location', coerce=int, empty_value=None, required=False)
+    status_today = forms.ChoiceField(label='Status Today', choices=STATUS_TODAY_CHOICES, initial='all')
+    date_from = forms.DateField(label='Free From', required=False, widget=forms.DateInput(attrs={'type': 'date'}, format='%Y-%m-%d'),
+                                help_text='Optional. With Free To, adds the Free and Conflicts columns (up to 92 days).')
+    date_to = forms.DateField(label='Free To', required=False, widget=forms.DateInput(attrs={'type': 'date'}, format='%Y-%m-%d'))
+
+    def __init__(self, *args, **kwargs):
+        location_choices = kwargs.pop('location_choices')
+        super(MooringReportForm, self).__init__(*args, **kwargs)
+        self.fields['location'].choices = [('', 'All')] + list(location_choices)
+        _add_bootstrap_classes(self)
+
+    def clean(self):
+        cleaned_data = super(MooringReportForm, self).clean()
+        _check_date_order(self, 'date_from', 'date_to')
+        date_from = cleaned_data.get('date_from')
+        date_to = cleaned_data.get('date_to')
+        if bool(date_from) != bool(date_to):
+            raise forms.ValidationError('Enter both Free From and Free To, or neither.')
+        if date_from and date_to and (date_to - date_from).days + 1 > self.MAX_FREE_DAYS:
+            raise forms.ValidationError('Free From to Free To can be at most {} days.'.format(self.MAX_FREE_DAYS))
+        return cleaned_data
+
+    def filters(self):
+        """Validated data as JSON-safe values for EmailReportRequest.filters."""
+        d = self.cleaned_data
+        return {
+            'location': d.get('location'),
+            'status_today': d.get('status_today'),
+            'date_from': d['date_from'].isoformat() if d.get('date_from') else None,
+            'date_to': d['date_to'].isoformat() if d.get('date_to') else None,
+        }

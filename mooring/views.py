@@ -368,6 +368,10 @@ class EmailReportsView(UserPassesTestMixin, TemplateView):
                 bound('admissions'), prefix='admissions',
                 location_choices=email_reports.admissions_location_choices(groups),
             ),
+            'mooring': app_forms.MooringReportForm(
+                bound('mooring'), prefix='mooring',
+                location_choices=email_reports.location_choices(groups),
+            ),
         }
         return groups, common_form, report_forms
 
