@@ -12,7 +12,7 @@ from decimal import Decimal
 import decouple
 import xlsxwriter
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q
 from django.template.loader import get_template
 from django.utils import timezone
@@ -479,6 +479,10 @@ REPORT_DESCRIPTIONS = {
             ('Details', 'Notes entered by staff.'),
             ('Created / Last Updated', 'When the closure was added and last changed.'),
         ],
+        'not_included': [
+            'Moorings outside your mooring groups, and private moorings.',
+            'Open periods (only closed periods are listed).',
+        ],
     },
     'booking': {
         'summary': 'One row per booked period of a rental mooring: which mooring, from when to when, '
@@ -497,6 +501,11 @@ REPORT_DESCRIPTIONS = {
             ('Overlaps With', 'Only with "Overlapping bookings only": other bookings on the same mooring site in the same period.'),
             ('Note', '"No time (whole day)": an older booking stored with a date only; it counts as the whole day.'),
         ],
+        'not_included': [
+            'Moorings outside your mooring groups, and private moorings.',
+            'Booking rows without a booking.',
+            'Bookings cancelled with "Cancel Booking", because that removes their rows.',
+        ],
     },
     'admissions': {
         'summary': 'One row per daily admission (AD number), bought on its own or together with a mooring booking: '
@@ -514,6 +523,10 @@ REPORT_DESCRIPTIONS = {
             ('Mobile', 'Mobile number entered for the admission.'),
             ('Created', 'When the admission was created.'),
             ('Mooring Booking', 'PS number of the mooring booking the admission was bought with; empty when bought on its own.'),
+        ],
+        'not_included': [
+            'Admissions whose locations are outside your mooring groups.',
+            'Admissions without any arrival date line and without a location.',
         ],
     },
 }
@@ -642,23 +655,44 @@ def process_pending_requests():
         process_request(Request.objects.get(id=request_id))
 
 
+def build_report(report_type, filters, user, max_rows):
+    """Build a report from ONE snapshot of the database: every query of the
+    report sees the same moment, and nothing can be written meanwhile
+    (REPEATABLE READ READ ONLY). Customer names read from Ledger (ledger_db)
+    use another connection and are not part of the snapshot."""
+    builder = REPORT_BUILDERS.get(report_type)
+    if builder is None:
+        raise ReportError('Unknown report type')
+    if connection.in_atomic_block:
+        # SET TRANSACTION must be the first statement of the transaction
+        raise ReportError('A report must not be built inside another transaction')
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+        built_at = timezone.now()
+        report = builder(filters or {}, user_mooring_groups(user), max_rows)
+    report.built_at = built_at
+    return report
+
+
 def process_request(report_request):
     Request = models.EmailReportRequest
     try:
         user = EmailUserRO.objects.filter(id=report_request.requested_by_id).first()
         if user is None or not user.is_staff:
             raise ReportError('Requester is not staff')
-        builder = REPORT_BUILDERS.get(report_request.report_type)
-        if builder is None:
-            raise ReportError('Unknown report type')
 
-        report = builder(report_request.filters or {}, user_mooring_groups(user), report_request.max_rows)
+        report = build_report(report_request.report_type, report_request.filters, user, report_request.max_rows)
         filename, content, mime = build_file(report, report_request.file_format)
 
+        description = REPORT_DESCRIPTIONS.get(report_request.report_type, {})
         context = {
             'report_name': report.name,
             'sentence': report.sentence,
-            'columns': REPORT_DESCRIPTIONS.get(report_request.report_type, {}).get('columns', []),
+            'built_at': format_datetime(report.built_at),
+            'requested_at': format_datetime(report_request.created),
+            'columns': description.get('columns', []),
+            'not_included': description.get('not_included', []),
             'row_count': len(report.rows),
             'truncated': report.truncated,
             'max_rows': report_request.max_rows,

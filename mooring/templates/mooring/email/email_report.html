@@ -4,6 +4,8 @@ The {{ report_name }} Report you requested is attached.<br>
 <br>
 <b>{{ sentence }}</b><br>
 <br>
+Data as of: {{ built_at }} (Perth time)<br>
+Requested: {{ requested_at }}<br>
 Rows: {{ row_count }}<br>
 {% if truncated %}
 <b>Only the first {{ max_rows }} rows are included.</b> Narrow the filters or raise "# Records for Report" to get the rest.<br>
@@ -14,4 +16,10 @@ Rows: {{ row_count }}<br>
 <table>
 {% for column, meaning in columns %}<tr><td valign="top"><b>{{ column }}</b></td><td>{{ meaning }}</td></tr>
 {% endfor %}</table>
+{% endif %}
+{% if not_included %}
+<br>
+<b>Not included:</b><br>
+{% for line in not_included %}- {{ line }}<br>
+{% endfor %}
 {% endif %}
