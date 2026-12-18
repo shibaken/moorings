@@ -19,6 +19,7 @@ from django.utils import timezone
 from ledger_api_client.ledger_models import EmailUserRO
 
 from mooring import models
+from mooring import utils
 from mooring.emails import TemplateEmailBase
 
 logger = logging.getLogger(__name__)
@@ -492,9 +493,10 @@ def status_today(moorings, now):
 
 
 def occupancy(moorings, start, end, now):
-    """{mooring id: [(start, text)]} closures and booking rows that overlap
-    [start, end). A closure without an end counts as its start moment only
-    (same as the customer availability)."""
+    """{mooring id: [(start, end, kind, text)]} closures ('closed') and booking
+    rows ('booked') that overlap [start, end), in start order. A closure
+    without an end counts as its start moment only (same as the customer
+    availability)."""
     found = {}
     closures = models.MooringAreaBookingRange.objects.filter(status=CLOSED, campground__in=moorings).filter(
         Q(range_end__isnull=False, range_start__lt=end, range_end__gt=start)
@@ -503,7 +505,7 @@ def occupancy(moorings, start, end, now):
     for c in closures:
         reason = c.closure_reason.text if c.closure_reason else 'no reason'
         text = 'Closed ({}) {} to {}'.format(reason, format_datetime(c.range_start), format_datetime(c.range_end) or 'no end')
-        found.setdefault(c.campground_id, []).append((c.range_start, text))
+        found.setdefault(c.campground_id, []).append((c.range_start, c.range_end or c.range_start, 'closed', text))
     rows = rows_in_window(
         models.MooringsiteBooking.objects.filter(occupying_booking(now), booking__isnull=False, campsite__mooringarea__in=moorings),
         start, end,
@@ -512,10 +514,86 @@ def occupancy(moorings, start, end, now):
         r_start, r_end, _ = row_period(r)
         text = '{} {} to {} ({})'.format(r.booking.confirmation_number, format_datetime(r_start), format_datetime(r_end),
                                         r.booking.get_booking_type_display())
-        found.setdefault(r.campsite.mooringarea_id, []).append((r_start, text))
+        found.setdefault(r.campsite.mooringarea_id, []).append((r_start, r_end, 'booked', text))
     for items in found.values():
         items.sort(key=lambda item: item[0])
     return found
+
+
+BOOKABLE_ONLINE_TYPE = 0  # MooringArea.MOORING_TYPE_CHOICES: 0 Bookable Online
+BOOKABLE_PER_SITE = 0  # MooringArea.SITE_TYPE_CHOICES: 0 Bookable Per Site
+
+
+def overlaps_day(items, kind, day):
+    """True when an occupancy item of this kind overlaps the local day.
+    A closure without an end (start == end) counts when it starts that day."""
+    day_from, day_to = day_start(day), day_start(day + timedelta(days=1))
+    for start, end, item_kind, _ in items:
+        if item_kind != kind:
+            continue
+        if start == end and day_from <= start < day_to:
+            return True
+        if start < day_to and end > day_from:
+            return True
+    return False
+
+
+def bookable_online(mooring, date_from, date_to, items, today):
+    """('Yes' / 'No' / 'Unknown', reason): can a customer book every day
+    date_from..date_to on the customer page? Built in the same way as the
+    customer API (BaseAvailabilityViewSet2.retrieve): the periods of each day
+    come from utils.get_visit_rates, each period starts as 'open', and it
+    gets the status from utils.get_campsite_availability when that returned
+    a status for the period. The departure date is date_to + 1 day, so the
+    days shown are date_from..date_to, as on the customer page."""
+    if mooring.mooring_type != BOOKABLE_ONLINE_TYPE:
+        # The customer API refuses these moorings ("Mooring doesn't support online bookings")
+        return 'No', 'Not bookable online (Mooring Type: {})'.format(mooring.get_mooring_type_display())
+    if mooring.site_type != BOOKABLE_PER_SITE:
+        # The customer API builds the page by site class for these moorings
+        # (api.py, "if ground.site_type in (1, 2)"); that path is not copied here.
+        return 'Unknown', 'Customer page groups this mooring by site class (not checked)'
+    sites = models.Mooringsite.objects.filter(mooringarea=mooring)
+    if not sites.exists():
+        return 'No', 'No mooring site'
+    departure = date_to + timedelta(days=1)
+    try:
+        rates = utils.get_visit_rates(sites, date_from, departure)
+        availability = utils.get_campsite_availability(sites, date_from, departure, None, None)
+    except Exception:
+        # The availability code can raise for one mooring; only this row is affected
+        logger.exception('Bookable Online check failed for mooring %s', mooring.id)
+        return 'Unknown', 'The availability check failed (see the log)'
+
+    day = date_from
+    while day <= date_to:
+        statuses = []
+        for site in sites:
+            day_result = availability.get(site.pk, {}).get(day)
+            status_map = day_result[1] if day_result else None
+            for period in rates[site.pk][day]['booking_period']:
+                status = 'open'
+                if status_map and period['id'] in status_map:
+                    status = status_map[period['id']]
+                statuses.append(status)
+        if 'open' not in statuses:
+            if day < today:
+                reason = 'Past date'
+            elif not statuses:
+                reason = 'No rate'
+            elif 'toofar' in statuses:
+                reason = 'Too far ahead'
+            elif 'maxstay' in statuses:
+                reason = 'Over max stay'
+            elif overlaps_day(items, 'closed', day):
+                reason = 'Closed'
+            elif overlaps_day(items, 'booked', day):
+                reason = 'Booked'
+            else:
+                reason = 'Not available'
+            return 'No', '{} ({})'.format(reason, format_date(day))
+        day += timedelta(days=1)
+    return 'Yes', ''
 
 
 def build_mooring_report(filters, groups, max_rows):
@@ -540,7 +618,8 @@ def build_mooring_report(filters, groups, max_rows):
     header = ['Mooring', 'Location', 'Physical Type', 'Class', 'Mooring Type', 'Vessel Size Limit', 'Vessel Draft Limit',
               'Vessel Beam Limit', 'Vessel Weight Limit', 'Status Today', 'Current Closure Reason', 'Current Closure End']
     if check_free:
-        header += ['Free', 'Conflicts']
+        header += ['Free', 'Conflicts', 'Bookable Online', 'Bookable Online Reason']
+    today = timezone.localdate()
     rows = []
     for m in moorings:
         is_open, closure = statuses[m.id]
@@ -559,11 +638,12 @@ def build_mooring_report(filters, groups, max_rows):
             format_datetime(closure.range_end) if closure else '',
         ]
         if check_free:
+            items = conflicts.get(m.id, [])
             if m.site_count == 0:
                 row += ['No site', '']
             else:
-                items = conflicts.get(m.id, [])
-                row += ['No' if items else 'Yes', '; '.join(text for _, text in items)]
+                row += ['No' if items else 'Yes', '; '.join(item[3] for item in items)]
+            row += list(bookable_online(m, date_from, date_to, items, today))
         rows.append(row)
 
     return Report('Mooring', header, rows, truncated, describe_mooring(filters, groups))
@@ -575,7 +655,7 @@ def describe_mooring(filters, groups):
     date_from = format_date(parse_date(filters.get('date_from')))
     date_to = format_date(parse_date(filters.get('date_to')))
     if date_from and date_to:
-        sentence += ', with Free checked for {} to {}'.format(date_from, date_to)
+        sentence += ', with Free and Bookable Online checked for {} to {}'.format(date_from, date_to)
     return sentence + '.'
 
 
@@ -643,7 +723,8 @@ REPORT_DESCRIPTIONS = {
     },
     'mooring': {
         'summary': 'One row per rental mooring: its type and vessel limits, whether it is open today, and, when '
-                   'Free From and Free To are given, whether it is free (no closure and no booking) on those dates.',
+                   'Free From and Free To are given, whether it is free (no closure and no booking) on those dates '
+                   'and whether customers can book it online for those dates.',
         'columns': [
             ('Mooring', 'Name of the rental mooring.'),
             ('Location', 'Marine park of the mooring.'),
@@ -654,10 +735,15 @@ REPORT_DESCRIPTIONS = {
             ('Free', 'Only with Free From/To: Yes when no closure and no booking overlaps the dates. Confirmed bookings '
                      'and temporary reservations that have not expired count as bookings.'),
             ('Conflicts', 'Only with Free From/To: the closures and bookings that make the mooring not free (Perth time).'),
+            ('Bookable Online', 'Only with Free From/To: Yes when the customer booking page offers at least one booking '
+                                'period on every day, worked out in the same way as that page (for the whole dates as one stay).'),
+            ('Bookable Online Reason', 'When not bookable: the reason and the first day that fails, e.g. "Booked (2026-12-20)", '
+                                       '"Too far ahead", "Over max stay", "No rate", "Past date", "Not bookable online".'),
         ],
         'not_included': [
             'Moorings outside your mooring groups, and private moorings.',
             'Free does not check prices, booking periods, the advance booking limit, the maximum stay or the vessel limits.',
+            'Bookable Online does not apply the vessel limits (the customer page shows only moorings that fit the vessel).',
         ],
     },
     'admissions': {

@@ -656,7 +656,7 @@ class MooringReportForm(forms.Form):
     location = forms.TypedChoiceField(label='Location', coerce=int, empty_value=None, required=False)
     status_today = forms.ChoiceField(label='Status Today', choices=STATUS_TODAY_CHOICES, initial='all')
     date_from = forms.DateField(label='Free From', required=False, widget=forms.DateInput(attrs={'type': 'date'}, format='%Y-%m-%d'),
-                                help_text='Optional. With Free To, adds the Free and Conflicts columns (up to 92 days).')
+                                help_text='Optional. With Free To, adds the Free, Conflicts and Bookable Online columns (up to 92 days).')
     date_to = forms.DateField(label='Free To', required=False, widget=forms.DateInput(attrs={'type': 'date'}, format='%Y-%m-%d'))
 
     def __init__(self, *args, **kwargs):
