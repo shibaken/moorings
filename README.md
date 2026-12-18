@@ -43,6 +43,8 @@ required environment variables at run time. Example content:
     EMAIL_INSTANCE='UAT' (DEV/TEST/UAT/PROD)
     NON_PROD_EMAIL='comma@separated.email,listfor@nonproduction.emails'
     CONTENT_SECURITY_POLICY="frame-ancestors 'self'; object-src 'none'; base-uri 'self'" (optional, this is the default; an empty value switches the Content-Security-Policy header off)
+    EMAIL_REPORTS_PER_RUN=3 (optional, this is the default; email report requests handled per cron run, /dashboard/email-reports/)
+    EMAIL_REPORTS_MAX_ROWS=100000 (optional, this is the default; largest "# Records for Report" a staff member can ask for)
 
 # Mooring Rental Booking System
 
