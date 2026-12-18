@@ -524,17 +524,32 @@ BOOKABLE_ONLINE_TYPE = 0  # MooringArea.MOORING_TYPE_CHOICES: 0 Bookable Online
 BOOKABLE_PER_SITE = 0  # MooringArea.SITE_TYPE_CHOICES: 0 Bookable Per Site
 
 
-def overlaps_day(items, kind, day):
-    """True when an occupancy item of this kind overlaps the local day.
-    A closure without an end (start == end) counts when it starts that day."""
-    day_from, day_to = day_start(day), day_start(day + timedelta(days=1))
+def period_windows(day, periods):
+    """(start, end) of each booking period of the day, as the availability code
+    builds them: the day plus start_time / finish_time; a finish before the
+    start is on the next day (e.g. 10:00 to 09:59)."""
+    windows = []
+    for period in periods:
+        if period.get('start_time') is None or period.get('finish_time') is None:
+            continue
+        start = timezone.make_aware(datetime.combine(day, period['start_time']))
+        end = timezone.make_aware(datetime.combine(day, period['finish_time']))
+        if end < start:
+            end += timedelta(days=1)
+        windows.append((start, end))
+    return windows
+
+
+def overlaps_periods(items, kind, windows):
+    """True when an occupancy item of this kind overlaps one of the period
+    windows. Touching counts, as in the availability code (it compares with
+    >= and <=). A closure without an end is the moment it starts."""
     for start, end, item_kind, _ in items:
         if item_kind != kind:
             continue
-        if start == end and day_from <= start < day_to:
-            return True
-        if start < day_to and end > day_from:
-            return True
+        for window_start, window_end in windows:
+            if start <= window_end and end >= window_start:
+                return True
     return False
 
 
@@ -568,6 +583,7 @@ def bookable_online(mooring, date_from, date_to, items, today):
     day = date_from
     while day <= date_to:
         statuses = []
+        periods = []
         for site in sites:
             day_result = availability.get(site.pk, {}).get(day)
             status_map = day_result[1] if day_result else None
@@ -576,6 +592,7 @@ def bookable_online(mooring, date_from, date_to, items, today):
                 if status_map and period['id'] in status_map:
                     status = status_map[period['id']]
                 statuses.append(status)
+                periods.append(period)
         if 'open' not in statuses:
             if day < today:
                 reason = 'Past date'
@@ -585,9 +602,10 @@ def bookable_online(mooring, date_from, date_to, items, today):
                 reason = 'Too far ahead'
             elif 'maxstay' in statuses:
                 reason = 'Over max stay'
-            elif overlaps_day(items, 'closed', day):
+            # Which item closes the day's periods (their real times, not the calendar day)
+            elif overlaps_periods(items, 'closed', period_windows(day, periods)):
                 reason = 'Closed'
-            elif overlaps_day(items, 'booked', day):
+            elif overlaps_periods(items, 'booked', period_windows(day, periods)):
                 reason = 'Booked'
             else:
                 reason = 'Not available'
